@@ -2618,7 +2618,7 @@ async function loadAllData(){
   }));
 
   showLoading('Cargando personal…');
-  const {data:usersData}=await supa.from('users').select('*');
+  const {data:usersData}=await supa.from('users').select('id,username,name,role,email,phone,esp,turno,on_duty');
   if(usersData&&usersData.length>2){
     // DB already has staff — use it
     USERS=usersData.map(r=>({id:r.id,user:r.username,pass:r.pass,role:r.role,name:r.name,email:r.email||'',phone:r.phone||''}));
@@ -2639,7 +2639,7 @@ async function loadAllData(){
       await supa.from('users').upsert(seedRows.slice(i,i+20),{onConflict:'id',ignoreDuplicates:true});
     }
     // Reload after seed
-    const {data:fresh}=await supa.from('users').select('*');
+    const {data:fresh}=await supa.from('users').select('id,username,name,role,email,phone,esp,turno,on_duty');
     if(fresh){
       USERS=fresh.map(r=>({id:r.id,user:r.username,pass:r.pass,role:r.role,name:r.name,email:r.email||'',phone:r.phone||''}));
       ESPEC=fresh.filter(r=>r.role==='medico').map(r=>({id:r.id,name:r.name,spec:r.esp||'',turns:r.turno||'L-D 00:00-24:00',email:r.email||'',phone:r.phone||'',color:'blu',turno:false}));
@@ -2765,7 +2765,7 @@ async function refreshNotifs(){
 }
 
 async function refreshUsers(){
-  const {data}=await supa.from('users').select('*');
+  const {data}=await supa.from('users').select('id,username,name,role,email,phone,esp,turno,on_duty');
   if(data){
     USERS=data.map(r=>({id:r.id,user:r.username,pass:r.pass,role:r.role,name:r.name,email:r.email||'',phone:r.phone||''}));
     ESPEC=data.filter(r=>r.role==='medico').map(r=>({id:r.id,name:r.name,spec:r.esp||'',turns:r.turno||'L-D 00:00-24:00',email:r.email||'',phone:r.phone||'',color:'blu',turno:false}));
@@ -2830,54 +2830,58 @@ async function doLogin(){
 
   showLoading('Verificando credenciales…');
   try{
-    // PASO 1 — Buscar el usuario por username en la tabla users para obtener su email
-    const {data:rows,error:dbErr}=await supa.from('users').select('*').eq('username',u);
-    if(dbErr||!rows||rows.length===0){
-      hideLoading();
-      err.style.display='block';
-      err.textContent='Usuario no encontrado.';
-      return;
-    }
-    // Verificar que el rol seleccionado coincide
-    const found=rows.find(x=>x.role===selRole);
-    if(!found){
-      hideLoading();
-      err.style.display='block';
-      err.textContent='Contraseña incorrecta o rol no corresponde.';
-      return;
-    }
-
-    // PASO 2 — Autenticar con Supabase Auth usando el email del usuario
-    if(found.email){
-      const {data:authData,error:authErr}=await supa.auth.signInWithPassword({
-        email: found.email,
-        password: p
+    // ══════════════════════════════════════════════════════════════
+    // VALIDACIÓN EN EL SERVIDOR
+    //
+    // Antes este bloque descargaba la tabla users completa —con las
+    // contraseñas— y comparaba en el navegador. Cualquiera podía
+    // reproducir esa petición con la clave pública del código fuente.
+    //
+    // Ahora se delega en la función /.netlify/functions/login, que
+    // contrasta la clave contra la tabla user_secrets usando la clave
+    // de servicio. El navegador nunca recibe contraseñas.
+    // ══════════════════════════════════════════════════════════════
+    let resp, datos;
+    try{
+      resp = await fetch('/.netlify/functions/login',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({usuario:u, clave:p, rol:selRole})
       });
-      if(authErr){
-        // Si falla Supabase Auth — fallback a contraseña local (migración gradual)
-        if(found.pass!==p){
-          hideLoading();
-          err.style.display='block';
-          err.textContent='Contraseña incorrecta.';
-          return;
-        }
-      }
-    } else {
-      // Sin email — verificar contraseña local
-      if(found.pass!==p){
-        hideLoading();
-        err.style.display='block';
-        err.textContent='Contraseña incorrecta.';
-        return;
+      datos = await resp.json();
+    }catch(e){
+      hideLoading();
+      err.style.display='block';
+      err.textContent='Sin conexión con el servidor. Verifica tu internet.';
+      return;
+    }
+
+    if(!datos || datos.ok!==true){
+      hideLoading();
+      err.style.display='block';
+      err.textContent = datos?.error || 'Usuario o contraseña incorrectos.';
+      return;
+    }
+
+    const found = datos.user;
+
+    // Sesión de Supabase Auth: necesaria para que las políticas de la
+    // base de datos reconozcan al usuario. Si falla no se interrumpe el
+    // ingreso, porque la contraseña ya fue validada en el servidor.
+    if(found.email){
+      try{
+        await supa.auth.signInWithPassword({ email: found.email, password: p });
+      }catch(e){
+        console.warn('[login] Sesión de Supabase Auth no establecida:', e.message);
       }
     }
 
-    // PASO 3 — Login exitoso
+    // Login exitoso
     err.style.display='none';
     CU={
       id:found.id,
-      user:found.username,
-      pass:'',           // ← ya no guardamos la contraseña en memoria
+      user:found.user,
+      pass:'',
       role:found.role,
       name:found.name,
       email:found.email||'',
