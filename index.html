@@ -2607,9 +2607,48 @@ async function sendEmailResend(to, subject, bodyText, surgData) {
 // ═══════════════════════════════════════════════════
 // SUPABASE — CARGAR DATOS
 // ═══════════════════════════════════════════════════
+// Supabase devuelve como máximo 1000 filas por consulta, sin importar lo
+// que se pida. Al superar ese número de cirugías, el sistema dejaba de ver
+// los registros nuevos: se guardaban bien, pero nunca llegaban al navegador.
+//
+// Esta función pide los datos por tandas de 1000 y las une, de modo que el
+// conjunto llega completo sin depender de ningún límite del servidor.
+//
+// «armarConsulta» debe ser una función que CREE una consulta nueva en cada
+// llamada: las consultas de Supabase se ejecutan una sola vez y no pueden
+// reutilizarse entre páginas.
+async function traerTodo(armarConsulta, etiqueta){
+  const TAM = 1000;          // tope por petición que impone Supabase
+  const MAX_PAGINAS = 100;   // cortafuegos: hasta 100.000 filas
+  let desde = 0, acumulado = [];
+
+  for(let pagina = 0; pagina < MAX_PAGINAS; pagina++){
+    const { data, error } = await armarConsulta().range(desde, desde + TAM - 1);
+
+    if(error){
+      console.warn('[traerTodo:'+etiqueta+'] página '+(pagina+1)+': '+error.message);
+      // Se devuelve lo acumulado: es preferible mostrar datos parciales
+      // a dejar la pantalla vacía por un fallo de red puntual.
+      return acumulado;
+    }
+    if(!data || !data.length) break;
+
+    acumulado = acumulado.concat(data);
+    if(data.length < TAM) break;   // última tanda
+    desde += TAM;
+  }
+  return acumulado;
+}
+
 async function loadAllData(){
   showLoading('Cargando cirugías…');
-  const {data:surgsData}=await supa.from('surgeries').select('*').order('fecha').order('hora');
+  // El orden incluye «id» como desempate: sin un criterio único, dos filas
+  // con la misma fecha y hora podrían cambiar de posición entre tandas y
+  // provocar registros duplicados o perdidos.
+  const surgsData = await traerTodo(
+    () => supa.from('surgeries').select('*').order('fecha').order('hora').order('id'),
+    'surgeries'
+  );
   if(surgsData) SURGS=surgsData.map(r=>({
     id:r.id, fecha:r.fecha, hora:r.hora, proc:r.proc, esp:r.esp||'', or:r.or_id,
     cir:r.cir, cir2:r.cir2||'', ane:r.ane||'', inst:r.inst||'', ayu:r.ayu||'',
@@ -2650,7 +2689,10 @@ async function loadAllData(){
 }
 
 async function refreshSurgs(){
-  const {data}=await supa.from('surgeries').select('*').order('fecha').order('hora');
+  const data = await traerTodo(
+    () => supa.from('surgeries').select('*').order('fecha').order('hora').order('id'),
+    'surgeries'
+  );
   if(data) SURGS=data.map(r=>({
     id:r.id, fecha:r.fecha, hora:r.hora, proc:r.proc, esp:r.esp||'', or:r.or_id,
     cir:r.cir, cir2:r.cir2||'', ane:r.ane||'', inst:r.inst||'', ayu:r.ayu||'',
@@ -2660,8 +2702,10 @@ async function refreshSurgs(){
 }
 
 async function refreshSOLS(){
-  const {data,error}=await supa.from('surgeries').select('*').like('id','sol%');
-  if(error){console.warn('[refreshSOLS]',error.message);return;}
+  const data = await traerTodo(
+    () => supa.from('surgeries').select('*').like('id','sol%').order('id'),
+    'solicitudes'
+  );
   if(data){
     SOLS=data.map(r=>{
       const obs=r.obs||'';
@@ -3097,14 +3141,11 @@ function allMeds(){return[...ESPEC,...RESID];}
 function renderDash(){
   checkUrgBanner();
   const ts=iso(D);
-  // DEBUG completo
-  const surgEmerg=SURGS.filter(s=>isEmerg(s.pri));
-  console.log('[DEBUG] ts=', ts, '| D=', D.toISOString());
-  console.log('[DEBUG] SURGS total:', SURGS.length, '| con Emergencia:', surgEmerg.length);
-  surgEmerg.forEach(s=>console.log('  EMERG SURG:', JSON.stringify({id:s.id,fecha:s.fecha,hora:s.hora,or:s.or,pri:s.pri,est:s.est})));
-  console.log('[DEBUG] SOLS total:', SOLS.length, '| Pendientes:', SOLS.filter(x=>x.est==='Pendiente').length);
-  SOLS.filter(s=>isEmerg(s.pri)).forEach(s=>console.log('  EMERG SOL:', JSON.stringify({id:s.id,fecha:s.fecha,hora:s.hora,or:s.or,pri:s.pri,est:s.est})));
-  console.log('[DEBUG] fecha===ts check:', surgEmerg.map(s=>({id:s.id,fecha:s.fecha,ts,match:s.fecha===ts,trim:String(s.fecha).trim().substring(0,10)===ts})));
+  // Resumen de carga en una sola línea. El bloque anterior imprimía una
+  // línea por cada cirugía de emergencia —unas 300 en cada renderizado—,
+  // lo que saturaba la consola y ocultaba los errores reales.
+  console.log('[QuirófanoHH] Cirugías: '+SURGS.length+' · Solicitudes: '+SOLS.length
+    +' · Pendientes: '+SOLS.filter(x=>x.est==='Pendiente').length);
   const td=SURGS.filter(s=>
     s.fecha===ts &&
     !(String(s.id).startsWith('sol')&&s.est==='Pendiente') &&
